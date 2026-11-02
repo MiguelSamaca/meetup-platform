@@ -1,6 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getCurrentProfile } from '@/lib/auth'
 import { crearContacto } from '@/app/actions/contactos'
+import SubmitButton from '@/components/admin/SubmitButton'
 import Link from 'next/link'
 
 export default async function NuevoContactoPage() {
@@ -94,12 +95,9 @@ export default async function NuevoContactoPage() {
           </div>
 
           <div className="flex gap-3 pt-2">
-            <button
-              type="submit"
-              className="bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-6 py-2.5 rounded-lg text-sm transition-colors"
-            >
+            <SubmitButton className="bg-emerald-500 hover:bg-emerald-600 text-white font-semibold px-6 py-2.5 rounded-lg text-sm transition-colors">
               Guardar contacto
-            </button>
+            </SubmitButton>
             <Link
               href="/admin/contactos"
               className="px-6 py-2.5 border border-gray-300 text-gray-600 rounded-lg text-sm hover:bg-gray-50 transition-colors"

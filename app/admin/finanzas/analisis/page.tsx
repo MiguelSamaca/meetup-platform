@@ -40,13 +40,23 @@ export default async function AnalisisPage({
   const inicio     = `${mes}-01`
   const inicioNext = `${shiftMes(mes, 1)}-01`
 
-  // Órdenes generadas en el mes (ventas)
-  const { data: oes } = await admin
+  // Ventas del mes: por fecha de venta (= primer pago del cliente). Si la
+  // migración 027 aún no corre, cae a la fecha de creación de la orden.
+  const camposOE = 'id, consecutivo, total_cotizacion, tipo_venta, contacto_id, created_at'
+  let { data: oes, error: errFecha } = await admin
     .from('ordenes_ejecucion')
-    .select('id, consecutivo, total_cotizacion, tipo_venta, contacto_id, created_at')
+    .select(`${camposOE}, fecha_venta`)
     .eq('tenant_id', tid)
-    .gte('created_at', inicio).lt('created_at', inicioNext)
-    .order('created_at', { ascending: false })
+    .gte('fecha_venta', inicio).lt('fecha_venta', inicioNext)
+    .order('fecha_venta', { ascending: false })
+  if (errFecha) {
+    ;({ data: oes } = await admin
+      .from('ordenes_ejecucion')
+      .select(camposOE)
+      .eq('tenant_id', tid)
+      .gte('created_at', inicio).lt('created_at', inicioNext)
+      .order('created_at', { ascending: false }) as unknown as { data: typeof oes })
+  }
 
   const oeIds = (oes ?? []).map(o => o.id)
 

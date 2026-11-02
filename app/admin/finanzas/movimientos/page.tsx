@@ -3,6 +3,7 @@ import { getCurrentProfile }  from '@/lib/auth'
 import { redirect }           from 'next/navigation'
 import Link                   from 'next/link'
 import MovimientosManager     from '@/components/admin/finanzas/MovimientosManager'
+import ImportarExtracto       from '@/components/admin/finanzas/ImportarExtracto'
 
 export const metadata = { title: 'Movimientos | Finanzas' }
 
@@ -60,6 +61,15 @@ export default async function MovimientosPage() {
           ← Finanzas
         </Link>
       </div>
+
+      {(cuentas?.length ?? 0) > 0 && (
+        <ImportarExtracto
+          cuentas={cuentas ?? []}
+          categorias={categorias ?? []}
+          proyectos={proyectos ?? []}
+          ventas={ventas}
+        />
+      )}
 
       <MovimientosManager
         cuentas={cuentas ?? []}
