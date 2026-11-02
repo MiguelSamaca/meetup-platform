@@ -155,7 +155,18 @@ const REGLAS: Regla[] = [
     clasificacion: 'financiero', categoria: 'Comisiones bancarias', concepto: () => 'Com.Mes B.Virtual' },
   { si: f => has(f.descripcion, /COMIS_COMP_INT/i),
     clasificacion: 'financiero', categoria: 'Comisiones bancarias',
-    concepto: f => `Comisión compra internacional tarjeta${/facebook|meta/i.test(f.identificacion) ? ' (Meta)' : ''}` },
+    concepto: f => {
+      const comercio = f.descripcion.match(/COMIS_COMP_INT_TD_([A-Z]+)/i)?.[1]?.toUpperCase()
+      const nombre = comercio === 'FACEBK' || /facebook|meta/i.test(f.identificacion) ? 'Meta'
+        : comercio === 'GOOGLE' ? 'Google' : comercio === 'KOMMO' ? 'Kommo' : comercio ?? ''
+      return `Comisión compra internacional tarjeta${nombre ? ` (${nombre})` : ''}`
+    } },
+  // Traspasos entre cuentas propias: se registran como par con "Traspaso entre cuentas"
+  { si: f => has(f.descripcion, /TRAN\.FON/i),
+    clasificacion: 'traspaso', categoria: null, concepto: () => 'Traspaso entre cuentas' },
+  // Rendimientos de la cuenta de ahorros
+  { si: f => f.credito > 0 && has(f.descripcion, /PAGO DE INTERESES/i),
+    clasificacion: 'financiero', categoria: 'Rendimientos financieros', concepto: () => 'Intereses cuenta de ahorros' },
   { si: (_, t) => has(t, /credibanco|creditbanco/i),
     clasificacion: 'financiero', categoria: 'Comisiones bancarias', concepto: () => 'CREDITBANCO' },
   { si: f => has(f.descripcion, /COM\.POR RECAUDO|DEBITO IVA CONV CASH|DB COMISI|COMISI[OÓ]N/i),
@@ -166,6 +177,12 @@ const REGLAS: Regla[] = [
     clasificacion: 'operacional', categoria: 'Servicios públicos', concepto: () => 'Pago Celular HiFi' },
   { si: (_, t) => has(t, /facebook|meta ads|facebk/i),
     clasificacion: 'operacional', categoria: 'Publicidad', concepto: () => 'Publicidad Meta' },
+  { si: (_, t) => has(t, /google\s*\*?\s*ads|google ads|ads google/i),
+    clasificacion: 'operacional', categoria: 'Publicidad', concepto: () => 'Publicidad Google Ads' },
+  { si: (_, t) => has(t, /kommo/i),
+    clasificacion: 'administrativo', categoria: 'Software y suscripciones', concepto: () => 'Kommo CRM' },
+  { si: (_, t) => has(t, /workspace/i),
+    clasificacion: 'administrativo', categoria: 'Software y suscripciones', concepto: () => 'Google Workspace' },
   { si: (_, t) => has(t, /juan abril|servicios de juan/i),
     clasificacion: 'operacional', categoria: 'Nómina', concepto: () => 'PAGO SERVICIOS JUAN' },
   { si: (_, t) => has(t, /transporte|flete/i),

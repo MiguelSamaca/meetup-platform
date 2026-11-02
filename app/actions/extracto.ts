@@ -135,6 +135,8 @@ export async function importarExtracto(
   const nuevas = []
   let omitidos = 0
   for (const f of filas) {
+    // Un traspaso son dos movimientos (uno por cuenta): se registra con "Traspaso entre cuentas"
+    if (f.clasificacion === 'traspaso') { omitidos++; continue }
     const k = clave(f.fecha, f.tipo, f.monto)
     const n = yaCargado.get(k) ?? 0
     if (n > 0) { yaCargado.set(k, n - 1); omitidos++; continue }

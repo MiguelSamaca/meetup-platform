@@ -13,7 +13,7 @@ interface Venta     { id: string; label: string }
 const CLASES = [
   { v: 'operacional', l: 'Operacional' }, { v: 'ventas', l: 'Ventas' },
   { v: 'administrativo', l: 'Administrativo' }, { v: 'financiero', l: 'Financiero' },
-  { v: 'proyecto', l: 'Proyecto' }, { v: 'otro', l: 'Otro' },
+  { v: 'proyecto', l: 'Proyecto' }, { v: 'traspaso', l: 'Traspaso (no se importa)' }, { v: 'otro', l: 'Otro' },
 ]
 
 /** Fila del .xlsx → valores simples (las fechas pasan a YYYY-MM-DD). */
@@ -39,7 +39,7 @@ export default function ImportarExtracto({
     setMsg('')
     start(async () => {
       const r = await previsualizarExtracto(crudas)
-      setFilas(r.filas.map(f => ({ ...f, incluir: !f.duplicado })))
+      setFilas(r.filas.map(f => ({ ...f, incluir: !f.duplicado && f.clasificacion !== 'traspaso' })))
       if (r.cuentaSugerida) setCuenta(r.cuentaSugerida)
       if (r.filas.length === 0) setMsg('No encontré movimientos. Copia las filas del Excel incluyendo la columna de fecha.')
     })
