@@ -168,6 +168,8 @@ const REGLAS: Regla[] = [
     clasificacion: 'operacional', categoria: 'Publicidad', concepto: () => 'Publicidad Meta' },
   { si: (_, t) => has(t, /juan abril|servicios de juan/i),
     clasificacion: 'operacional', categoria: 'Nómina', concepto: () => 'PAGO SERVICIOS JUAN' },
+  { si: (_, t) => has(t, /transporte|flete/i),
+    clasificacion: 'operacional', categoria: 'Transporte / Logística' },
   { si: (_, t) => has(t, /siigo/i),
     clasificacion: 'administrativo', categoria: 'Contabilidad / Legal', concepto: () => 'Siigo' },
   { si: (_, t) => has(t, /canva/i),
