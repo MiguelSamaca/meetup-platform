@@ -2,7 +2,8 @@
 
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
-import { crearCotizacion, editarCotizacion, type ItemInput } from '@/app/actions/cotizaciones'
+import { crearCotizacion, editarCotizacion } from '@/app/actions/cotizaciones'
+import type { ItemInput } from '@/lib/cotizaciones'
 import FotoUploader from '@/components/admin/FotoUploader'
 import { fmt } from '@/lib/format'
 import { PROVEEDORES } from '@/lib/proveedores'

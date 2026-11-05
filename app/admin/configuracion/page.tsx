@@ -1,3 +1,4 @@
+import Link from 'next/link'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getCurrentProfile } from '@/lib/auth'
 import { guardarConfiguracion } from '@/app/actions/configuracion'
@@ -21,6 +22,10 @@ export default async function ConfiguracionPage() {
         <p className="text-sm text-gray-500 mt-1">
           Estos datos aparecen en el encabezado de las cotizaciones.
         </p>
+        <Link href="/admin/configuracion/agentes"
+          className="inline-block mt-3 px-3 py-1.5 border border-gray-200 rounded-lg text-sm text-gray-600 hover:bg-gray-50">
+          🤖 Agentes de IA (llaves de acceso)
+        </Link>
       </div>
 
       <form action={guardarConfiguracion} className="space-y-6">

@@ -5,6 +5,7 @@ import { redirect } from 'next/navigation'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getCurrentProfile } from '@/lib/auth'
 import { logAudit } from '@/lib/audit'
+import { siguienteConsecutivo, filasItems, sincronizarCatalogo, type ItemInput } from '@/lib/cotizaciones'
 
 async function requireAdmin() {
   const profile = await getCurrentProfile()
@@ -12,74 +13,6 @@ async function requireAdmin() {
     throw new Error('No autorizado')
   }
   return profile
-}
-
-/**
- * Sincroniza los ítems de una cotización al catálogo de productos.
- * Solo inserta productos nuevos — nunca modifica los ya existentes.
- * Identifica duplicados por referencia (si existe) o por descripción.
- */
-async function sincronizarCatalogo(tenantId: string, items: ItemInput[]) {
-  if (!items.length) return
-  const admin = createAdminClient()
-
-  // Separar ítems con y sin referencia
-  const conRef   = items.filter(it => it.referencia?.trim())
-  const sinRef   = items.filter(it => !it.referencia?.trim())
-
-  // Buscar productos ya existentes para no duplicar
-  const referencias   = conRef.map(it => it.referencia.trim())
-  const descripciones = sinRef.map(it => it.descripcion.trim())
-
-  const [{ data: existentesPorRef }, { data: existentesPorDesc }] = await Promise.all([
-    referencias.length
-      ? admin.from('productos').select('referencia').eq('tenant_id', tenantId).in('referencia', referencias)
-      : Promise.resolve({ data: [] }),
-    descripciones.length
-      ? admin.from('productos').select('descripcion').eq('tenant_id', tenantId).in('descripcion', descripciones)
-      : Promise.resolve({ data: [] }),
-  ])
-
-  const refsExistentes  = new Set((existentesPorRef  ?? []).map((p: any) => p.referencia))
-  const descsExistentes = new Set((existentesPorDesc ?? []).map((p: any) => p.descripcion))
-
-  // Filtrar solo los que no existen aún
-  const nuevos = [
-    ...conRef.filter(it => !refsExistentes.has(it.referencia.trim())),
-    ...sinRef.filter(it => !descsExistentes.has(it.descripcion.trim())),
-  ]
-
-  if (!nuevos.length) return
-
-  await admin.from('productos').insert(
-    nuevos.map(it => ({
-      tenant_id:   tenantId,
-      referencia:  it.referencia?.trim() || null,
-      marca:       it.marca?.trim()      || null,
-      proveedor:   it.proveedor?.trim()  || null,
-      descripcion: it.descripcion.trim(),
-      foto_url:    it.foto_url || null,
-      unidad:      'und',
-      activo:      true,
-    }))
-  )
-
-  revalidatePath('/admin/productos')
-}
-
-export interface ItemInput {
-  referencia:      string
-  marca:           string
-  proveedor:       string
-  descripcion:     string
-  cantidad:        number
-  precio_unitario: number
-  descuento:       number
-  moneda_costo:    'COP' | 'USD'
-  costo_unitario:  number
-  trm:             number | null
-  orden:           number
-  foto_url:        string | null
 }
 
 export async function crearCotizacion(
@@ -105,14 +38,7 @@ export async function crearCotizacion(
   if (!contacto) throw new Error('Contacto no encontrado')
 
   // Consecutivo COT-YYYYMM-NNN
-  const { count } = await admin
-    .from('cotizaciones')
-    .select('*', { count: 'exact', head: true })
-    .eq('tenant_id', profile.tenant_id!)
-
-  const now         = new Date()
-  const yyyymm      = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
-  const consecutivo = `COT-${yyyymm}-${String((count ?? 0) + 1).padStart(3, '0')}`
+  const consecutivo = await siguienteConsecutivo(profile.tenant_id!)
 
   const { data: cot, error: cotError } = await admin
     .from('cotizaciones')
@@ -135,27 +61,14 @@ export async function crearCotizacion(
   if (items.length > 0) {
     const { error: itemsError } = await admin
       .from('cotizacion_items')
-      .insert(items.map((it, i) => ({
-        cotizacion_id:   cot.id,
-        referencia:      it.referencia || null,
-        marca:           it.marca      || null,
-        proveedor:       it.proveedor  || null,
-        descripcion:     it.descripcion,
-        cantidad:        it.cantidad,
-        precio_unitario: it.precio_unitario,
-        descuento:       it.descuento ?? 0,
-        moneda_costo:    it.moneda_costo,
-        costo_unitario:  it.costo_unitario,
-        trm:             it.moneda_costo === 'USD' ? it.trm : null,
-        orden:           it.orden ?? i,
-        foto_url:        it.foto_url || null,
-      })))
+      .insert(filasItems(cot.id, items))
 
     if (itemsError) throw new Error(itemsError.message)
   }
 
   // Auto-sync al catálogo de productos
   await sincronizarCatalogo(profile.tenant_id!, items)
+  revalidatePath('/admin/productos')
 
   await logAudit({
     tenantId:   profile.tenant_id,
@@ -218,27 +131,14 @@ export async function editarCotizacion(
   if (items.length > 0) {
     const { error: itemsError } = await admin
       .from('cotizacion_items')
-      .insert(items.map((it, i) => ({
-        cotizacion_id:   cotizacionId,
-        referencia:      it.referencia || null,
-        marca:           it.marca      || null,
-        proveedor:       it.proveedor  || null,
-        descripcion:     it.descripcion,
-        cantidad:        it.cantidad,
-        precio_unitario: it.precio_unitario,
-        descuento:       it.descuento ?? 0,
-        moneda_costo:    it.moneda_costo,
-        costo_unitario:  it.costo_unitario,
-        trm:             it.moneda_costo === 'USD' ? it.trm : null,
-        orden:           it.orden ?? i,
-        foto_url:        it.foto_url || null,
-      })))
+      .insert(filasItems(cotizacionId, items))
 
     if (itemsError) throw new Error(itemsError.message)
   }
 
   // Auto-sync al catálogo de productos
   await sincronizarCatalogo(profile.tenant_id!, items)
+  revalidatePath('/admin/productos')
 
   await logAudit({
     tenantId:   profile.tenant_id,
@@ -294,14 +194,8 @@ export async function duplicarCotizacion(cotizacionId: string, contactoId: strin
   if (!original) throw new Error('Cotización no encontrada')
 
   // 2. Generar nuevo consecutivo
-  const { count } = await admin
-    .from('cotizaciones')
-    .select('*', { count: 'exact', head: true })
-    .eq('tenant_id', profile.tenant_id!)
-
+  const consecutivo = await siguienteConsecutivo(profile.tenant_id!)
   const now         = new Date()
-  const yyyymm      = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
-  const consecutivo = `COT-${yyyymm}-${String((count ?? 0) + 1).padStart(3, '0')}`
 
   // 3. Insertar nueva cotización (borrador, fecha hoy)
   const { data: nueva, error: cotError } = await admin

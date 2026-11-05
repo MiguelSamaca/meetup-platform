@@ -1,0 +1,414 @@
+/**
+ * lib/agente/herramientas.ts
+ * Herramientas que el conector MCP (/api/mcp) ofrece a un agente externo.
+ * Todas trabajan solo dentro del tenant de la llave y dejan rastro en la
+ * bitácora con el nombre del agente.
+ *
+ * Para agregar una herramienta: súmala a HERRAMIENTAS con su esquema y su
+ * función. El nombre, la descripción y el esquema son lo que lee el agente.
+ */
+import { revalidatePath } from 'next/cache'
+import { createAdminClient } from '@/lib/supabase/admin'
+import { logAudit, type AuditAccion } from '@/lib/audit'
+import { siguienteConsecutivo, filasItems, sincronizarCatalogo, type ItemInput } from '@/lib/cotizaciones'
+import type { AgenteCtx } from '@/lib/agente/tokens'
+
+type Args = Record<string, any>
+interface Herramienta {
+  name:        string
+  description: string
+  inputSchema: Record<string, unknown>
+  run:         (ctx: AgenteCtx, args: Args, baseUrl: string) => Promise<unknown>
+}
+
+const ESTADOS = ['borrador', 'enviada', 'aprobada', 'rechazada']
+const IVA = 0.19
+
+/** Error que se le muestra al agente tal cual (datos mal enviados, no encontrado…). */
+export class ErrorAgente extends Error {}
+
+const texto  = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+const numero = (v: unknown, def = 0) => { const n = Number(v); return Number.isFinite(n) ? n : def }
+const limite = (v: unknown) => Math.min(Math.max(Math.trunc(numero(v, 20)), 1), 50)
+/** Quita caracteres que rompen el filtro .or() de PostgREST. */
+const patron = (v: string) => `%${v.replace(/[,()%*]/g, ' ').trim()}%`
+
+function auditar(ctx: AgenteCtx, accion: AuditAccion, entidad: string, entidadId: string | undefined, detalles: Record<string, unknown>) {
+  return logAudit({
+    tenantId:   ctx.tenantId,
+    userId:     ctx.userId,
+    userNombre: `${ctx.userNombre} (agente: ${ctx.agente})`,
+    accion, entidad, entidadId,
+    detalles: { ...detalles, via: 'conector_mcp' },
+  })
+}
+
+/* ── Ítems y totales ─────────────────────────────────────── */
+
+const ESQUEMA_ITEM = {
+  type: 'object',
+  required: ['descripcion', 'cantidad', 'precio_unitario'],
+  properties: {
+    descripcion:     { type: 'string', description: 'Nombre o descripción del producto' },
+    cantidad:        { type: 'number', description: 'Unidades' },
+    precio_unitario: { type: 'number', description: 'Precio de venta por unidad en COP, SIN IVA' },
+    referencia:      { type: 'string', description: 'Referencia o modelo del fabricante' },
+    marca:           { type: 'string' },
+    proveedor:       { type: 'string', description: 'A quién se le compra' },
+    descuento:       { type: 'number', description: 'Descuento en % (0 a 100). Por defecto 0' },
+    costo_unitario:  { type: 'number', description: 'Costo de compra por unidad, en la moneda de moneda_costo' },
+    moneda_costo:    { type: 'string', enum: ['COP', 'USD'], description: 'Moneda del costo. Por defecto COP' },
+    trm:             { type: 'number', description: 'Tasa de cambio, obligatoria si moneda_costo es USD' },
+    foto_url:        { type: 'string' },
+  },
+}
+
+function leerItems(v: unknown): ItemInput[] {
+  if (!Array.isArray(v) || v.length === 0) throw new ErrorAgente('items debe ser una lista con al menos un producto')
+  return v.map((it: Args, i) => {
+    const descripcion = texto(it?.descripcion)
+    if (!descripcion) throw new ErrorAgente(`El ítem ${i + 1} no tiene descripción`)
+    const cantidad = numero(it.cantidad)
+    if (cantidad <= 0) throw new ErrorAgente(`El ítem ${i + 1} (${descripcion}) necesita una cantidad mayor que 0`)
+    const precio = numero(it.precio_unitario, -1)
+    if (precio < 0) throw new ErrorAgente(`El ítem ${i + 1} (${descripcion}) necesita precio_unitario`)
+    const moneda = it.moneda_costo === 'USD' ? 'USD' : 'COP'
+    const trm = moneda === 'USD' ? numero(it.trm) : null
+    if (moneda === 'USD' && !(trm! > 0)) throw new ErrorAgente(`El ítem ${i + 1} (${descripcion}) tiene costo en USD y le falta la trm`)
+    return {
+      referencia:      texto(it.referencia),
+      marca:           texto(it.marca),
+      proveedor:       texto(it.proveedor),
+      descripcion,
+      cantidad,
+      precio_unitario: precio,
+      descuento:       Math.min(Math.max(numero(it.descuento), 0), 100),
+      moneda_costo:    moneda,
+      costo_unitario:  Math.max(numero(it.costo_unitario), 0),
+      trm,
+      orden:           i,
+      foto_url:        texto(it.foto_url) || null,
+    }
+  })
+}
+
+function totales(items: { cantidad: number; precio_unitario: number; descuento: number | null; costo_unitario: number; moneda_costo: string | null; trm: number | null }[]) {
+  let subtotal = 0, costo = 0
+  for (const it of items) {
+    const base = Number(it.cantidad) * Number(it.precio_unitario)
+    subtotal += base - base * Number(it.descuento ?? 0) / 100
+    costo    += Number(it.cantidad) * Number(it.costo_unitario) * (it.moneda_costo === 'USD' ? Number(it.trm ?? 0) : 1)
+  }
+  const r = (n: number) => Math.round(n)
+  return {
+    subtotal_sin_iva: r(subtotal),
+    iva_19:           r(subtotal * IVA),
+    total_con_iva:    r(subtotal * (1 + IVA)),
+    costo_total:      r(costo),
+    utilidad:         r(subtotal - costo),
+    margen_pct:       subtotal > 0 ? Math.round((subtotal - costo) / subtotal * 1000) / 10 : 0,
+  }
+}
+
+async function cotizacionPorConsecutivo(ctx: AgenteCtx, consecutivo: unknown) {
+  const c = texto(consecutivo).toUpperCase()
+  if (!c) throw new ErrorAgente('Falta el consecutivo (por ejemplo COT-202611-012)')
+  const admin = createAdminClient()
+  const { data } = await admin
+    .from('cotizaciones')
+    .select('id, contacto_id, consecutivo, estado, notas, fecha, validez_dias, mostrar_descuento, mostrar_descuento_total, contactos(nombre, email, telefono)')
+    .eq('tenant_id', ctx.tenantId)
+    .eq('consecutivo', c)
+    .maybeSingle()
+  if (!data) throw new ErrorAgente(`No encontré la cotización ${c}`)
+  return data
+}
+
+const urlCotizacion = (baseUrl: string, contactoId: string, cotId: string) =>
+  `${baseUrl}/admin/contactos/${contactoId}/cotizaciones/${cotId}`
+
+function revalidarCotizacion(contactoId: string, cotId?: string) {
+  revalidatePath(`/admin/contactos/${contactoId}`)
+  if (cotId) revalidatePath(`/admin/contactos/${contactoId}/cotizaciones/${cotId}`)
+  revalidatePath('/admin/cotizaciones')
+  revalidatePath('/admin/productos')
+}
+
+/* ── Herramientas ────────────────────────────────────────── */
+
+export const HERRAMIENTAS: Herramienta[] = [
+  {
+    name: 'buscar_contactos',
+    description: 'Busca clientes (contactos) por nombre, correo o teléfono. Úsala antes de crear una cotización para obtener el contacto_id, y antes de crear un contacto para no duplicarlo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        texto:  { type: 'string', description: 'Parte del nombre, correo o teléfono. Vacío lista los más recientes' },
+        limite: { type: 'number', description: 'Máximo de resultados (1 a 50, por defecto 20)' },
+      },
+    },
+    async run(ctx, a) {
+      const admin = createAdminClient()
+      let q = admin.from('contactos')
+        .select('id, nombre, email, telefono, cargo, empresas(nombre)')
+        .eq('tenant_id', ctx.tenantId).eq('activo', true)
+        .order('created_at', { ascending: false }).limit(limite(a.limite))
+      const t = texto(a.texto)
+      if (t) { const p = patron(t); q = q.or(`nombre.ilike.${p},email.ilike.${p},telefono.ilike.${p}`) }
+      const { data, error } = await q
+      if (error) throw new Error(error.message)
+      return (data ?? []).map((c: any) => ({ id: c.id, nombre: c.nombre, email: c.email, telefono: c.telefono, cargo: c.cargo, empresa: c.empresas?.nombre ?? null }))
+    },
+  },
+
+  {
+    name: 'crear_contacto',
+    description: 'Crea un cliente nuevo. Si ya existe uno con el mismo nombre exacto, no lo duplica y devuelve el existente (ya_existia: true).',
+    inputSchema: {
+      type: 'object',
+      required: ['nombre'],
+      properties: {
+        nombre:   { type: 'string' },
+        email:    { type: 'string' },
+        telefono: { type: 'string' },
+        cargo:    { type: 'string' },
+        notas:    { type: 'string', description: 'Por ejemplo, de qué publicidad llegó' },
+      },
+    },
+    async run(ctx, a) {
+      const nombre = texto(a.nombre)
+      if (!nombre) throw new ErrorAgente('Falta el nombre')
+      const admin = createAdminClient()
+      const { data: existente } = await admin.from('contactos')
+        .select('id, nombre, email, telefono').eq('tenant_id', ctx.tenantId).ilike('nombre', nombre).limit(1).maybeSingle()
+      if (existente) return { ...existente, ya_existia: true }
+
+      const { data, error } = await admin.from('contactos').insert({
+        tenant_id: ctx.tenantId, nombre,
+        email: texto(a.email) || null, telefono: texto(a.telefono) || null,
+        cargo: texto(a.cargo) || null, notas: texto(a.notas) || null, activo: true,
+      }).select('id, nombre, email, telefono').single()
+      if (error) throw new Error(error.message)
+
+      await auditar(ctx, 'crear_contacto', 'contacto', data.id, { nombre })
+      revalidatePath('/admin/contactos')
+      return { ...data, ya_existia: false }
+    },
+  },
+
+  {
+    name: 'buscar_productos',
+    description: 'Busca en el catálogo de productos por descripción, referencia, marca o proveedor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        texto:  { type: 'string' },
+        limite: { type: 'number', description: '1 a 50, por defecto 20' },
+      },
+    },
+    async run(ctx, a) {
+      const admin = createAdminClient()
+      let q = admin.from('productos')
+        .select('id, referencia, marca, proveedor, descripcion, unidad, foto_url')
+        .eq('tenant_id', ctx.tenantId).eq('activo', true)
+        .order('created_at', { ascending: false }).limit(limite(a.limite))
+      const t = texto(a.texto)
+      if (t) { const p = patron(t); q = q.or(`descripcion.ilike.${p},referencia.ilike.${p},marca.ilike.${p},proveedor.ilike.${p}`) }
+      const { data, error } = await q
+      if (error) throw new Error(error.message)
+      return data ?? []
+    },
+  },
+
+  {
+    name: 'crear_producto',
+    description: 'Agrega un producto al catálogo. No hace falta antes de cotizar: al crear una cotización, los productos que no estén en el catálogo se agregan solos.',
+    inputSchema: {
+      type: 'object',
+      required: ['descripcion'],
+      properties: {
+        descripcion: { type: 'string' },
+        referencia:  { type: 'string' },
+        marca:       { type: 'string' },
+        proveedor:   { type: 'string' },
+        unidad:      { type: 'string', description: 'Por defecto und' },
+        foto_url:    { type: 'string' },
+      },
+    },
+    async run(ctx, a) {
+      const descripcion = texto(a.descripcion)
+      if (!descripcion) throw new ErrorAgente('Falta la descripción')
+      const referencia = texto(a.referencia) || null
+      const admin = createAdminClient()
+
+      let dup = admin.from('productos').select('id, referencia, marca, proveedor, descripcion').eq('tenant_id', ctx.tenantId).limit(1)
+      dup = referencia ? dup.eq('referencia', referencia) : dup.eq('descripcion', descripcion)
+      const { data: existente } = await dup.maybeSingle()
+      if (existente) return { ...existente, ya_existia: true }
+
+      const { data, error } = await admin.from('productos').insert({
+        tenant_id: ctx.tenantId, descripcion, referencia,
+        marca: texto(a.marca) || null, proveedor: texto(a.proveedor) || null,
+        unidad: texto(a.unidad) || 'und', foto_url: texto(a.foto_url) || null, activo: true,
+      }).select('id, referencia, marca, proveedor, descripcion').single()
+      if (error) throw new Error(error.message)
+
+      await auditar(ctx, 'crear_producto', 'producto', data.id, { descripcion, referencia })
+      revalidatePath('/admin/productos')
+      return { ...data, ya_existia: false }
+    },
+  },
+
+  {
+    name: 'listar_cotizaciones',
+    description: 'Lista las cotizaciones más recientes, con cliente, estado y total. Puede filtrar por estado o por nombre del cliente.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        estado:  { type: 'string', enum: ESTADOS },
+        cliente: { type: 'string', description: 'Parte del nombre del cliente' },
+        limite:  { type: 'number', description: '1 a 50, por defecto 20' },
+      },
+    },
+    async run(ctx, a, baseUrl) {
+      const admin = createAdminClient()
+      let q = admin.from('cotizaciones')
+        .select('id, contacto_id, consecutivo, estado, fecha, validez_dias, contactos!inner(nombre), cotizacion_items(cantidad, precio_unitario, descuento, costo_unitario, moneda_costo, trm)')
+        .eq('tenant_id', ctx.tenantId)
+        .order('created_at', { ascending: false }).limit(limite(a.limite))
+      if (ESTADOS.includes(a.estado)) q = q.eq('estado', a.estado)
+      const cliente = texto(a.cliente)
+      if (cliente) q = q.ilike('contactos.nombre', patron(cliente))
+      const { data, error } = await q
+      if (error) throw new Error(error.message)
+      return (data ?? []).map((c: any) => {
+        const t = totales(c.cotizacion_items ?? [])
+        return {
+          consecutivo: c.consecutivo, fecha: c.fecha, estado: c.estado, cliente: c.contactos?.nombre,
+          items: (c.cotizacion_items ?? []).length, subtotal_sin_iva: t.subtotal_sin_iva, total_con_iva: t.total_con_iva,
+          url: urlCotizacion(baseUrl, c.contacto_id, c.id),
+        }
+      })
+    },
+  },
+
+  {
+    name: 'ver_cotizacion',
+    description: 'Muestra una cotización completa: cliente, ítems, subtotal, IVA, total, costo y margen.',
+    inputSchema: {
+      type: 'object',
+      required: ['consecutivo'],
+      properties: { consecutivo: { type: 'string', description: 'Por ejemplo COT-202611-012' } },
+    },
+    async run(ctx, a, baseUrl) {
+      const cot: any = await cotizacionPorConsecutivo(ctx, a.consecutivo)
+      const admin = createAdminClient()
+      const { data: items } = await admin.from('cotizacion_items')
+        .select('referencia, marca, proveedor, descripcion, cantidad, precio_unitario, descuento, costo_unitario, moneda_costo, trm')
+        .eq('cotizacion_id', cot.id).order('orden')
+      return {
+        consecutivo: cot.consecutivo, estado: cot.estado, fecha: cot.fecha, validez_dias: cot.validez_dias, notas: cot.notas,
+        cliente: cot.contactos, items: items ?? [], ...totales(items ?? []),
+        url: urlCotizacion(baseUrl, cot.contacto_id, cot.id),
+      }
+    },
+  },
+
+  {
+    name: 'crear_cotizacion',
+    description: 'Crea una cotización para un cliente con sus productos. Los precios van en COP SIN IVA (el ERP suma el 19 %). Los productos que no estén en el catálogo se agregan solos. Devuelve el consecutivo, los totales y el enlace para verla o descargarla.',
+    inputSchema: {
+      type: 'object',
+      required: ['contacto_id', 'items'],
+      properties: {
+        contacto_id:  { type: 'string', description: 'id del cliente, sacado de buscar_contactos o crear_contacto' },
+        items:        { type: 'array', items: ESQUEMA_ITEM },
+        estado:       { type: 'string', enum: ESTADOS, description: 'Por defecto borrador' },
+        notas:        { type: 'string' },
+        validez_dias: { type: 'number', description: 'Por defecto 30' },
+        fecha:        { type: 'string', description: 'YYYY-MM-DD, por defecto hoy' },
+        mostrar_descuento:       { type: 'boolean', description: 'Mostrar el descuento por producto en el PDF. Por defecto true' },
+        mostrar_descuento_total: { type: 'boolean', description: 'Mostrar el descuento total en el PDF. Por defecto true' },
+      },
+    },
+    async run(ctx, a, baseUrl) {
+      const admin = createAdminClient()
+      const { data: contacto } = await admin.from('contactos')
+        .select('id, nombre').eq('id', texto(a.contacto_id)).eq('tenant_id', ctx.tenantId).maybeSingle()
+      if (!contacto) throw new ErrorAgente('No encontré ese contacto_id. Búscalo con buscar_contactos o créalo con crear_contacto')
+
+      const items  = leerItems(a.items)
+      const estado = ESTADOS.includes(a.estado) ? a.estado : 'borrador'
+      const fecha  = /^\d{4}-\d{2}-\d{2}$/.test(texto(a.fecha)) ? texto(a.fecha) : new Date().toISOString().split('T')[0]
+      const consecutivo = await siguienteConsecutivo(ctx.tenantId)
+
+      const { data: cot, error } = await admin.from('cotizaciones').insert({
+        tenant_id: ctx.tenantId, contacto_id: contacto.id, consecutivo, estado,
+        notas: texto(a.notas) || null, fecha,
+        validez_dias: Math.trunc(numero(a.validez_dias, 30)) || 30,
+        mostrar_descuento:       a.mostrar_descuento !== false,
+        mostrar_descuento_total: a.mostrar_descuento_total !== false,
+      }).select('id').single()
+      if (error || !cot) throw new Error(error?.message ?? 'Error creando cotización')
+
+      const { error: itemsError } = await admin.from('cotizacion_items').insert(filasItems(cot.id, items))
+      if (itemsError) {
+        await admin.from('cotizaciones').delete().eq('id', cot.id)
+        throw new Error(itemsError.message)
+      }
+      await sincronizarCatalogo(ctx.tenantId, items)
+
+      await auditar(ctx, 'crear_cotizacion', 'cotizacion', cot.id, { consecutivo, contacto: contacto.nombre, estado, items: items.length })
+      revalidarCotizacion(contacto.id, cot.id)
+      return { consecutivo, estado, cliente: contacto.nombre, ...totales(items), url: urlCotizacion(baseUrl, contacto.id, cot.id) }
+    },
+  },
+
+  {
+    name: 'actualizar_cotizacion',
+    description: 'Cambia una cotización existente: estado, notas, validez o productos. Si envías items, REEMPLAZAN todos los productos de la cotización (manda la lista completa).',
+    inputSchema: {
+      type: 'object',
+      required: ['consecutivo'],
+      properties: {
+        consecutivo:  { type: 'string' },
+        estado:       { type: 'string', enum: ESTADOS },
+        notas:        { type: 'string' },
+        validez_dias: { type: 'number' },
+        items:        { type: 'array', items: ESQUEMA_ITEM, description: 'Lista completa nueva de productos' },
+      },
+    },
+    async run(ctx, a, baseUrl) {
+      const cot: any = await cotizacionPorConsecutivo(ctx, a.consecutivo)
+      const admin = createAdminClient()
+
+      const cambios: Args = {}
+      if (a.estado !== undefined) {
+        if (!ESTADOS.includes(a.estado)) throw new ErrorAgente(`Estado no válido. Usa: ${ESTADOS.join(', ')}`)
+        cambios.estado = a.estado
+      }
+      if (a.notas !== undefined) cambios.notas = texto(a.notas) || null
+      if (a.validez_dias !== undefined) cambios.validez_dias = Math.trunc(numero(a.validez_dias, 30)) || 30
+      const items = a.items !== undefined ? leerItems(a.items) : null
+      if (!Object.keys(cambios).length && !items) throw new ErrorAgente('No mandaste nada para cambiar')
+
+      if (Object.keys(cambios).length) {
+        const { error } = await admin.from('cotizaciones').update(cambios).eq('id', cot.id).eq('tenant_id', ctx.tenantId)
+        if (error) throw new Error(error.message)
+      }
+      if (items) {
+        await admin.from('cotizacion_items').delete().eq('cotizacion_id', cot.id)
+        const { error } = await admin.from('cotizacion_items').insert(filasItems(cot.id, items))
+        if (error) throw new Error(error.message)
+        await sincronizarCatalogo(ctx.tenantId, items)
+      }
+
+      await auditar(ctx, 'editar_cotizacion', 'cotizacion', cot.id, { consecutivo: cot.consecutivo, ...cambios, items: items?.length })
+      revalidarCotizacion(cot.contacto_id, cot.id)
+
+      const { data: actuales } = await admin.from('cotizacion_items')
+        .select('cantidad, precio_unitario, descuento, costo_unitario, moneda_costo, trm').eq('cotizacion_id', cot.id)
+      return { consecutivo: cot.consecutivo, estado: cambios.estado ?? cot.estado, ...totales(actuales ?? []), url: urlCotizacion(baseUrl, cot.contacto_id, cot.id) }
+    },
+  },
+]

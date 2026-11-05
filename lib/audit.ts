@@ -48,6 +48,9 @@ export type AuditAccion =
   | 'eliminar_movimiento'
   | 'registrar_traspaso'
   | 'crear_cuenta'
+  // Conector para agentes externos
+  | 'crear_llave_agente'
+  | 'revocar_llave_agente'
 
 interface AuditParams {
   tenantId?:   string | null
