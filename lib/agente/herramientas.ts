@@ -59,7 +59,7 @@ const ESQUEMA_ITEM = {
     costo_unitario:  { type: 'number', description: 'Costo de compra por unidad, en la moneda de moneda_costo' },
     moneda_costo:    { type: 'string', enum: ['COP', 'USD'], description: 'Moneda del costo. Por defecto COP' },
     trm:             { type: 'number', description: 'Tasa de cambio, obligatoria si moneda_costo es USD' },
-    foto_url:        { type: 'string' },
+    foto_url:        { type: 'string', description: 'URL de la foto. Si se omite, se toma la del catálogo por referencia' },
   },
 }
 
@@ -90,6 +90,18 @@ function leerItems(v: unknown): ItemInput[] {
       foto_url:        texto(it.foto_url) || null,
     }
   })
+}
+
+/** Ítems sin foto: la toma del catálogo si hay un producto con la misma referencia (sin importar espacios ni mayúsculas). */
+async function completarFotos(tenantId: string, items: ItemInput[]) {
+  const faltan = items.filter(it => !it.foto_url && it.referencia)
+  if (!faltan.length) return
+  const clave = (s: string) => s.replace(/[\s\-_.]/g, '').toUpperCase()
+  const admin = createAdminClient()
+  const { data } = await admin.from('productos')
+    .select('referencia, foto_url').eq('tenant_id', tenantId).not('foto_url', 'is', null).not('referencia', 'is', null)
+  const fotos = new Map((data ?? []).map(p => [clave(p.referencia!), p.foto_url as string]))
+  for (const it of faltan) it.foto_url = fotos.get(clave(it.referencia)) ?? null
 }
 
 function totales(items: { cantidad: number; precio_unitario: number; descuento: number | null; costo_unitario: number; moneda_costo: string | null; trm: number | null }[]) {
@@ -198,7 +210,7 @@ export const HERRAMIENTAS: Herramienta[] = [
 
   {
     name: 'buscar_productos',
-    description: 'Busca en el catálogo de productos por descripción, referencia, marca o proveedor.',
+    description: 'Busca en el catálogo de productos por descripción, referencia, marca o proveedor. Úsala antes de cotizar para reutilizar la referencia exacta (así la cotización trae la foto del catálogo).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -338,6 +350,7 @@ export const HERRAMIENTAS: Herramienta[] = [
       if (!contacto) throw new ErrorAgente('No encontré ese contacto_id. Búscalo con buscar_contactos o créalo con crear_contacto')
 
       const items  = leerItems(a.items)
+      await completarFotos(ctx.tenantId, items)
       const estado = ESTADOS.includes(a.estado) ? a.estado : 'borrador'
       const fecha  = /^\d{4}-\d{2}-\d{2}$/.test(texto(a.fecha)) ? texto(a.fecha) : new Date().toISOString().split('T')[0]
       const consecutivo = await siguienteConsecutivo(ctx.tenantId)
@@ -390,6 +403,7 @@ export const HERRAMIENTAS: Herramienta[] = [
       if (a.notas !== undefined) cambios.notas = texto(a.notas) || null
       if (a.validez_dias !== undefined) cambios.validez_dias = Math.trunc(numero(a.validez_dias, 30)) || 30
       const items = a.items !== undefined ? leerItems(a.items) : null
+      if (items) await completarFotos(ctx.tenantId, items)
       if (!Object.keys(cambios).length && !items) throw new ErrorAgente('No mandaste nada para cambiar')
 
       if (Object.keys(cambios).length) {
