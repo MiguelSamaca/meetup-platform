@@ -154,11 +154,15 @@ const CLASES = ['operacional', 'ventas', 'administrativo', 'financiero', 'proyec
 async function ordenPorConsecutivo(ctx: AgenteCtx, consecutivo: unknown) {
   const c = texto(consecutivo).toUpperCase()
   if (!c) throw new ErrorAgente('Falta el consecutivo de la orden (por ejemplo OE-202611-010)')
-  const { data } = await createAdminClient().from('ordenes_ejecucion')
-    .select('id, consecutivo, estado, tipo_venta, contacto_id, total_cotizacion, total_con_iva, proyectos(id, nombre)')
+  // ordenes_ejecucion no tiene llaves foráneas declaradas: el proyecto se busca aparte
+  const admin = createAdminClient()
+  const { data } = await admin.from('ordenes_ejecucion')
+    .select('id, consecutivo, estado, tipo_venta, contacto_id, total_cotizacion, total_con_iva')
     .eq('tenant_id', ctx.tenantId).eq('consecutivo', c).maybeSingle()
   if (!data) throw new ErrorAgente(`No encontré la orden ${c}`)
-  return data as any
+  const { data: proyecto } = await admin.from('proyectos')
+    .select('id, nombre').eq('orden_ejecucion_id', data.id).maybeSingle()
+  return { ...data, proyecto } as any
 }
 
 async function cuentaPorNombre(ctx: AgenteCtx, nombre: unknown) {
@@ -481,18 +485,35 @@ export const HERRAMIENTAS: Herramienta[] = [
       },
     },
     async run(ctx, a) {
-      let q = createAdminClient().from('ordenes_ejecucion')
-        .select('consecutivo, estado, tipo_venta, total_cotizacion, total_con_iva, created_at, contactos!inner(nombre), cotizaciones(consecutivo), proyectos(nombre)')
+      // Sin llaves foráneas en ordenes_ejecucion: cliente, cotización y proyecto se leen aparte
+      const admin = createAdminClient()
+      let q = admin.from('ordenes_ejecucion')
+        .select('id, consecutivo, estado, tipo_venta, total_cotizacion, total_con_iva, contacto_id, cotizacion_id')
         .eq('tenant_id', ctx.tenantId).order('created_at', { ascending: false }).limit(limite(a.limite))
       if (a.estado === 'activa' || a.estado === 'completada') q = q.eq('estado', a.estado)
       const cliente = texto(a.cliente)
-      if (cliente) q = q.ilike('contactos.nombre', patron(cliente))
+      if (cliente) {
+        const { data: cs } = await admin.from('contactos').select('id')
+          .eq('tenant_id', ctx.tenantId).ilike('nombre', patron(cliente))
+        if (!cs?.length) return []
+        q = q.in('contacto_id', cs.map(c => c.id))
+      }
       const { data, error } = await q
       if (error) throw new Error(error.message)
-      return (data ?? []).map((o: any) => ({
-        consecutivo: o.consecutivo, cliente: o.contactos?.nombre, cotizacion: o.cotizaciones?.consecutivo ?? null,
+      const ordenes = data ?? []
+      const ids = (k: 'contacto_id' | 'cotizacion_id' | 'id') => [...new Set(ordenes.map(o => o[k]).filter(Boolean))] as string[]
+      const [{ data: cts }, { data: cots }, { data: proys }] = await Promise.all([
+        admin.from('contactos').select('id, nombre').in('id', ids('contacto_id')),
+        admin.from('cotizaciones').select('id, consecutivo').in('id', ids('cotizacion_id')),
+        admin.from('proyectos').select('nombre, orden_ejecucion_id').in('orden_ejecucion_id', ids('id')),
+      ])
+      const nombre = new Map((cts ?? []).map(c => [c.id, c.nombre]))
+      const cot = new Map((cots ?? []).map(c => [c.id, c.consecutivo]))
+      const proy = new Map((proys ?? []).map(p => [p.orden_ejecucion_id, p.nombre]))
+      return ordenes.map(o => ({
+        consecutivo: o.consecutivo, cliente: nombre.get(o.contacto_id) ?? null, cotizacion: cot.get(o.cotizacion_id) ?? null,
         tipo_venta: o.tipo_venta, estado: o.estado, total_sin_iva: Number(o.total_cotizacion), total_con_iva: Number(o.total_con_iva),
-        proyecto: o.proyectos?.[0]?.nombre ?? null,
+        proyecto: proy.get(o.id) ?? null,
       }))
     },
   },
@@ -660,7 +681,7 @@ export const HERRAMIENTAS: Herramienta[] = [
         let orden_ejecucion_id = null, proyecto_id = null
         if (texto(m.consecutivo_orden)) {
           const oe = await memo(`o:${texto(m.consecutivo_orden).toUpperCase()}`, () => ordenPorConsecutivo(ctx, m.consecutivo_orden))
-          const proy = oe.proyectos?.[0]?.id
+          const proy = oe.proyecto?.id
           if (oe.tipo_venta !== 'directa' && proy) proyecto_id = proy
           else orden_ejecucion_id = oe.id
         }
