@@ -48,6 +48,7 @@ export type AuditAccion =
   | 'eliminar_movimiento'
   | 'registrar_traspaso'
   | 'crear_cuenta'
+  | 'crear_categoria'
   // Conector para agentes externos
   | 'crear_llave_agente'
   | 'revocar_llave_agente'

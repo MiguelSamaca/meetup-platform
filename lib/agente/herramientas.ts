@@ -11,6 +11,7 @@ import { revalidatePath } from 'next/cache'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { logAudit, type AuditAccion } from '@/lib/audit'
 import { siguienteConsecutivo, filasItems, sincronizarCatalogo, type ItemInput } from '@/lib/cotizaciones'
+import { crearOrdenDesdeCotizacion, crearProyectoDesdeOrden } from '@/lib/ordenes'
 import type { AgenteCtx } from '@/lib/agente/tokens'
 
 type Args = Record<string, any>
@@ -144,6 +145,49 @@ function revalidarCotizacion(contactoId: string, cotId?: string) {
   if (cotId) revalidatePath(`/admin/contactos/${contactoId}/cotizaciones/${cotId}`)
   revalidatePath('/admin/cotizaciones')
   revalidatePath('/admin/productos')
+}
+
+/* ── Órdenes, cuentas y categorías ───────────────────────── */
+
+const CLASES = ['operacional', 'ventas', 'administrativo', 'financiero', 'proyecto', 'otro']
+
+async function ordenPorConsecutivo(ctx: AgenteCtx, consecutivo: unknown) {
+  const c = texto(consecutivo).toUpperCase()
+  if (!c) throw new ErrorAgente('Falta el consecutivo de la orden (por ejemplo OE-202611-010)')
+  const { data } = await createAdminClient().from('ordenes_ejecucion')
+    .select('id, consecutivo, estado, tipo_venta, contacto_id, total_cotizacion, total_con_iva, proyectos(id, nombre)')
+    .eq('tenant_id', ctx.tenantId).eq('consecutivo', c).maybeSingle()
+  if (!data) throw new ErrorAgente(`No encontré la orden ${c}`)
+  return data as any
+}
+
+async function cuentaPorNombre(ctx: AgenteCtx, nombre: unknown) {
+  const n = texto(nombre)
+  if (!n) throw new ErrorAgente('Falta la cuenta (usa listar_cuentas_y_categorias)')
+  const { data } = await createAdminClient().from('cuentas')
+    .select('id, nombre').eq('tenant_id', ctx.tenantId).eq('activo', true).ilike('nombre', patron(n))
+  if (!data?.length) throw new ErrorAgente(`No encontré la cuenta "${n}"`)
+  if (data.length > 1) throw new ErrorAgente(`"${n}" coincide con varias cuentas: ${data.map(c => c.nombre).join(', ')}`)
+  return data[0]
+}
+
+async function categoriaPorNombre(ctx: AgenteCtx, nombre: unknown, clase: string) {
+  const n = texto(nombre)
+  if (!n) return null
+  const { data } = await createAdminClient().from('movimiento_categorias')
+    .select('id, nombre, clase').eq('tenant_id', ctx.tenantId).eq('activo', true).ilike('nombre', n)
+  const cat = (data ?? []).find(c => c.clase === clase) ?? data?.[0]
+  if (!cat) throw new ErrorAgente(`No existe la categoría "${n}". Créala con crear_categoria o usa listar_cuentas_y_categorias`)
+  return cat
+}
+
+const clave = (fecha: string, tipo: string, monto: number) => `${fecha}|${tipo}|${Number(monto).toFixed(2)}`
+
+function revalidarFinanzas() {
+  revalidatePath('/admin/finanzas/movimientos')
+  revalidatePath('/admin/finanzas')
+  revalidatePath('/admin/finanzas/flujo')
+  revalidatePath('/admin/finanzas/analisis')
 }
 
 /* ── Herramientas ────────────────────────────────────────── */
@@ -423,6 +467,266 @@ export const HERRAMIENTAS: Herramienta[] = [
       const { data: actuales } = await admin.from('cotizacion_items')
         .select('cantidad, precio_unitario, descuento, costo_unitario, moneda_costo, trm').eq('cotizacion_id', cot.id)
       return { consecutivo: cot.consecutivo, estado: cambios.estado ?? cot.estado, ...totales(actuales ?? []), url: urlCotizacion(baseUrl, cot.contacto_id, cot.id) }
+    },
+  },
+  {
+    name: 'listar_ordenes',
+    description: 'Lista las órdenes de ejecución (ventas cerradas) con cliente, tipo de venta, estado, total y proyecto asociado.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cliente: { type: 'string', description: 'Parte del nombre del cliente' },
+        estado:  { type: 'string', enum: ['activa', 'completada'] },
+        limite:  { type: 'number', description: '1 a 50, por defecto 20' },
+      },
+    },
+    async run(ctx, a) {
+      let q = createAdminClient().from('ordenes_ejecucion')
+        .select('consecutivo, estado, tipo_venta, total_cotizacion, total_con_iva, created_at, contactos!inner(nombre), cotizaciones(consecutivo), proyectos(nombre)')
+        .eq('tenant_id', ctx.tenantId).order('created_at', { ascending: false }).limit(limite(a.limite))
+      if (a.estado === 'activa' || a.estado === 'completada') q = q.eq('estado', a.estado)
+      const cliente = texto(a.cliente)
+      if (cliente) q = q.ilike('contactos.nombre', patron(cliente))
+      const { data, error } = await q
+      if (error) throw new Error(error.message)
+      return (data ?? []).map((o: any) => ({
+        consecutivo: o.consecutivo, cliente: o.contactos?.nombre, cotizacion: o.cotizaciones?.consecutivo ?? null,
+        tipo_venta: o.tipo_venta, estado: o.estado, total_sin_iva: Number(o.total_cotizacion), total_con_iva: Number(o.total_con_iva),
+        proyecto: o.proyectos?.[0]?.nombre ?? null,
+      }))
+    },
+  },
+
+  {
+    name: 'crear_orden_ejecucion',
+    description: 'Convierte una cotización APROBADA en orden de ejecución (la venta cerrada). tipo_venta "directa" para productos que se entregan sin instalación; "proyecto" si lleva instalación (después usa crear_proyecto). Si la orden ya existe, la devuelve.',
+    inputSchema: {
+      type: 'object',
+      required: ['consecutivo_cotizacion', 'tipo_venta'],
+      properties: {
+        consecutivo_cotizacion: { type: 'string', description: 'Por ejemplo COT-202611-028' },
+        tipo_venta: { type: 'string', enum: ['directa', 'proyecto'] },
+        completada: { type: 'boolean', description: 'true si el producto ya se entregó (marca la orden como completada)' },
+      },
+    },
+    async run(ctx, a, baseUrl) {
+      const cot: any = await cotizacionPorConsecutivo(ctx, a.consecutivo_cotizacion)
+      if (cot.estado !== 'aprobada') {
+        throw new ErrorAgente(`La ${cot.consecutivo} está "${cot.estado}". Primero apruébala con actualizar_cotizacion (estado: aprobada)`)
+      }
+      const tipo = a.tipo_venta === 'directa' ? 'directa' : 'proyecto'
+      const oe = await crearOrdenDesdeCotizacion(ctx.tenantId, cot.id, tipo)
+      if (!oe.yaExistia) {
+        await auditar(ctx, 'crear_orden_ejecucion', 'orden_ejecucion', oe.id, { consecutivo: oe.consecutivo, cotizacion: cot.consecutivo, tipo_venta: tipo, items: oe.items })
+      }
+      if (a.completada === true) {
+        await createAdminClient().from('ordenes_ejecucion')
+          .update({ estado: 'completada', completed_at: new Date().toISOString() })
+          .eq('id', oe.id).eq('tenant_id', ctx.tenantId)
+        await auditar(ctx, 'completar_orden_ejecucion', 'orden_ejecucion', oe.id, { consecutivo: oe.consecutivo })
+      }
+      revalidatePath('/admin/ordenes')
+      revalidatePath(`/admin/ordenes/${oe.id}`)
+      revalidatePath(`/admin/contactos/${cot.contacto_id}`)
+      return {
+        consecutivo: oe.consecutivo, ya_existia: oe.yaExistia, cotizacion: cot.consecutivo, tipo_venta: tipo,
+        estado: a.completada === true ? 'completada' : 'activa', url: `${baseUrl}/admin/ordenes/${oe.id}`,
+      }
+    },
+  },
+
+  {
+    name: 'completar_orden',
+    description: 'Marca una orden de ejecución como completada (producto entregado o proyecto terminado).',
+    inputSchema: { type: 'object', required: ['consecutivo_orden'], properties: { consecutivo_orden: { type: 'string' } } },
+    async run(ctx, a) {
+      const oe = await ordenPorConsecutivo(ctx, a.consecutivo_orden)
+      await createAdminClient().from('ordenes_ejecucion')
+        .update({ estado: 'completada', completed_at: new Date().toISOString() })
+        .eq('id', oe.id).eq('tenant_id', ctx.tenantId)
+      await auditar(ctx, 'completar_orden_ejecucion', 'orden_ejecucion', oe.id, { consecutivo: oe.consecutivo })
+      revalidatePath('/admin/ordenes')
+      revalidatePath(`/admin/ordenes/${oe.id}`)
+      return { consecutivo: oe.consecutivo, estado: 'completada' }
+    },
+  },
+
+  {
+    name: 'crear_proyecto',
+    description: 'Crea el proyecto de una orden de ejecución tipo proyecto, con sus 10 etapas AV. Si ya existe, lo devuelve.',
+    inputSchema: { type: 'object', required: ['consecutivo_orden'], properties: { consecutivo_orden: { type: 'string' } } },
+    async run(ctx, a, baseUrl) {
+      const oe = await ordenPorConsecutivo(ctx, a.consecutivo_orden)
+      if (oe.tipo_venta === 'directa') {
+        throw new ErrorAgente(`La ${oe.consecutivo} es venta directa: no lleva proyecto. Si sí lleva instalación, créala como tipo proyecto`)
+      }
+      const p = await crearProyectoDesdeOrden(ctx.tenantId, oe.id)
+      if (!p.yaExistia) await auditar(ctx, 'crear_proyecto', 'proyecto', p.id, { nombre: p.nombre, oe: oe.consecutivo })
+      revalidatePath('/admin/proyectos')
+      revalidatePath(`/admin/ordenes/${oe.id}`)
+      return { proyecto: p.nombre, ya_existia: p.yaExistia, orden: oe.consecutivo, url: `${baseUrl}/admin/proyectos/${p.id}` }
+    },
+  },
+
+  {
+    name: 'listar_cuentas_y_categorias',
+    description: 'Devuelve las cuentas bancarias con su saldo actual y las categorías de movimientos agrupadas por clasificación. Úsala antes de registrar movimientos.',
+    inputSchema: { type: 'object', properties: {} },
+    async run(ctx) {
+      const admin = createAdminClient()
+      const [{ data: cuentas }, { data: cats }, { data: movs }] = await Promise.all([
+        admin.from('cuentas').select('id, nombre, saldo_inicial').eq('tenant_id', ctx.tenantId).eq('activo', true),
+        admin.from('movimiento_categorias').select('nombre, clase').eq('tenant_id', ctx.tenantId).eq('activo', true).order('nombre'),
+        admin.from('movimientos').select('cuenta_id, tipo, monto').eq('tenant_id', ctx.tenantId),
+      ])
+      const neto = new Map<string, number>()
+      for (const m of movs ?? []) neto.set(m.cuenta_id, (neto.get(m.cuenta_id) ?? 0) + (m.tipo === 'entrada' ? 1 : -1) * Number(m.monto))
+      const categorias: Record<string, string[]> = {}
+      for (const c of cats ?? []) (categorias[c.clase] ??= []).push(c.nombre)
+      return {
+        cuentas: (cuentas ?? []).map(c => ({ nombre: c.nombre, saldo: Math.round((Number(c.saldo_inicial) + (neto.get(c.id) ?? 0)) * 100) / 100 })),
+        categorias,
+      }
+    },
+  },
+
+  {
+    name: 'crear_categoria',
+    description: 'Crea una categoría de movimientos. Si ya existe con ese nombre y clasificación, la devuelve.',
+    inputSchema: {
+      type: 'object',
+      required: ['nombre', 'clasificacion'],
+      properties: { nombre: { type: 'string' }, clasificacion: { type: 'string', enum: CLASES } },
+    },
+    async run(ctx, a) {
+      const nombre = texto(a.nombre)
+      if (!nombre || !CLASES.includes(a.clasificacion)) throw new ErrorAgente(`Falta el nombre o la clasificación (${CLASES.join(', ')})`)
+      const admin = createAdminClient()
+      const { data: existe } = await admin.from('movimiento_categorias').select('nombre, clase')
+        .eq('tenant_id', ctx.tenantId).ilike('nombre', nombre).eq('clase', a.clasificacion).maybeSingle()
+      if (existe) return { ...existe, ya_existia: true }
+      const { data, error } = await admin.from('movimiento_categorias')
+        .insert({ tenant_id: ctx.tenantId, nombre, clase: a.clasificacion }).select('id, nombre, clase').single()
+      if (error) throw new Error(error.message)
+      await auditar(ctx, 'crear_categoria', 'movimiento_categoria', data.id, { nombre, clase: a.clasificacion })
+      revalidatePath('/admin/finanzas/movimientos')
+      return { nombre: data.nombre, clase: data.clase, ya_existia: false }
+    },
+  },
+
+  {
+    name: 'registrar_movimientos',
+    description: 'Registra uno o varios movimientos bancarios (entradas o salidas). Para pagos de clientes o a proveedores de una venta, manda consecutivo_orden: queda ligado a la orden (y a su proyecto si lo tiene). Omite los que ya existan en la misma cuenta con igual fecha, tipo y monto. Para pasar plata entre cuentas propias usa registrar_traspaso.',
+    inputSchema: {
+      type: 'object',
+      required: ['movimientos'],
+      properties: {
+        movimientos: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['cuenta', 'fecha', 'tipo', 'monto', 'clasificacion'],
+            properties: {
+              cuenta:            { type: 'string', description: 'Nombre (o parte) de la cuenta, p. ej. "CORRIENTE"' },
+              fecha:             { type: 'string', description: 'YYYY-MM-DD' },
+              tipo:              { type: 'string', enum: ['entrada', 'salida'] },
+              monto:             { type: 'number', description: 'Valor positivo, admite centavos' },
+              concepto:          { type: 'string' },
+              clasificacion:     { type: 'string', enum: CLASES },
+              categoria:         { type: 'string', description: 'Nombre exacto de la categoría' },
+              consecutivo_orden: { type: 'string', description: 'OE a la que pertenece (pagos de clientes, anticipos, pagos a proveedores)' },
+            },
+          },
+        },
+      },
+    },
+    async run(ctx, a) {
+      if (!Array.isArray(a.movimientos) || !a.movimientos.length) throw new ErrorAgente('movimientos debe ser una lista')
+      if (a.movimientos.length > 200) throw new ErrorAgente('Máximo 200 movimientos por llamada')
+      const admin = createAdminClient()
+      const filas = []
+      const cache = new Map<string, any>()
+      const memo = async (k: string, f: () => Promise<any>) => { if (!cache.has(k)) cache.set(k, await f()); return cache.get(k) }
+
+      for (const [i, m] of (a.movimientos as Args[]).entries()) {
+        const fecha = texto(m.fecha)
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) throw new ErrorAgente(`Movimiento ${i + 1}: fecha inválida (usa YYYY-MM-DD)`)
+        if (m.tipo !== 'entrada' && m.tipo !== 'salida') throw new ErrorAgente(`Movimiento ${i + 1}: tipo debe ser entrada o salida`)
+        const monto = Math.round(numero(m.monto) * 100) / 100
+        if (!(monto > 0)) throw new ErrorAgente(`Movimiento ${i + 1}: el monto debe ser mayor que 0`)
+        if (!CLASES.includes(m.clasificacion)) throw new ErrorAgente(`Movimiento ${i + 1}: clasificación inválida (${CLASES.join(', ')})`)
+        const cuenta = await memo(`c:${texto(m.cuenta)}`, () => cuentaPorNombre(ctx, m.cuenta))
+        const cat = await memo(`k:${texto(m.categoria)}|${m.clasificacion}`, () => categoriaPorNombre(ctx, m.categoria, m.clasificacion))
+        let orden_ejecucion_id = null, proyecto_id = null
+        if (texto(m.consecutivo_orden)) {
+          const oe = await memo(`o:${texto(m.consecutivo_orden).toUpperCase()}`, () => ordenPorConsecutivo(ctx, m.consecutivo_orden))
+          const proy = oe.proyectos?.[0]?.id
+          if (oe.tipo_venta !== 'directa' && proy) proyecto_id = proy
+          else orden_ejecucion_id = oe.id
+        }
+        filas.push({
+          tenant_id: ctx.tenantId, cuenta_id: cuenta.id, fecha, tipo: m.tipo, monto,
+          concepto: texto(m.concepto) || null, clasificacion: m.clasificacion, categoria_id: cat?.id ?? null,
+          orden_ejecucion_id, proyecto_id, recurrente: false, created_by: ctx.userId,
+        })
+      }
+
+      // Duplicados: misma cuenta + fecha + tipo + monto (cuenta repeticiones)
+      const fechas = filas.map(f => f.fecha).sort()
+      const { data: existentes } = await admin.from('movimientos').select('cuenta_id, fecha, tipo, monto')
+        .eq('tenant_id', ctx.tenantId).gte('fecha', fechas[0]).lte('fecha', fechas[fechas.length - 1])
+      const ya = new Map<string, number>()
+      for (const e of existentes ?? []) { const k = `${e.cuenta_id}|${clave(e.fecha, e.tipo, e.monto)}`; ya.set(k, (ya.get(k) ?? 0) + 1) }
+      const nuevas = [], omitidos = []
+      for (const f of filas) {
+        const k = `${f.cuenta_id}|${clave(f.fecha, f.tipo, f.monto)}`
+        if ((ya.get(k) ?? 0) > 0) { ya.set(k, ya.get(k)! - 1); omitidos.push(`${f.fecha} ${f.tipo} ${f.monto}`); continue }
+        nuevas.push(f)
+      }
+      if (nuevas.length) {
+        const { error } = await admin.from('movimientos').insert(nuevas)
+        if (error) throw new Error(error.message)
+        await auditar(ctx, 'registrar_movimiento', 'movimiento', undefined, { insertados: nuevas.length, omitidos: omitidos.length })
+        revalidarFinanzas()
+      }
+      return { registrados: nuevas.length, omitidos_por_duplicado: omitidos }
+    },
+  },
+
+  {
+    name: 'registrar_traspaso',
+    description: 'Registra un traspaso entre dos cuentas propias (sale de una y entra a la otra, ligados). Omite si ya existe un traspaso igual.',
+    inputSchema: {
+      type: 'object',
+      required: ['cuenta_origen', 'cuenta_destino', 'monto', 'fecha'],
+      properties: {
+        cuenta_origen:  { type: 'string' },
+        cuenta_destino: { type: 'string' },
+        monto:          { type: 'number' },
+        fecha:          { type: 'string', description: 'YYYY-MM-DD' },
+      },
+    },
+    async run(ctx, a) {
+      const origen = await cuentaPorNombre(ctx, a.cuenta_origen)
+      const destino = await cuentaPorNombre(ctx, a.cuenta_destino)
+      if (origen.id === destino.id) throw new ErrorAgente('Las cuentas deben ser distintas')
+      const monto = Math.round(numero(a.monto) * 100) / 100
+      const fecha = texto(a.fecha)
+      if (!(monto > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) throw new ErrorAgente('Revisa monto y fecha (YYYY-MM-DD)')
+      const admin = createAdminClient()
+      const { data: dup } = await admin.from('movimientos').select('id').eq('tenant_id', ctx.tenantId)
+        .eq('cuenta_id', origen.id).eq('fecha', fecha).eq('tipo', 'salida').eq('monto', monto).eq('clasificacion', 'traspaso').limit(1)
+      if (dup?.length) return { registrado: false, motivo: 'Ya existe ese traspaso' }
+      const transferencia_id = crypto.randomUUID()
+      const base = { tenant_id: ctx.tenantId, fecha, clasificacion: 'traspaso', transferencia_id, recurrente: false, created_by: ctx.userId }
+      const { error } = await admin.from('movimientos').insert([
+        { ...base, cuenta_id: origen.id, tipo: 'salida', monto, concepto: `Traspaso a ${destino.nombre}` },
+        { ...base, cuenta_id: destino.id, tipo: 'entrada', monto, concepto: `Traspaso de ${origen.nombre}` },
+      ])
+      if (error) throw new Error(error.message)
+      await auditar(ctx, 'registrar_traspaso', 'movimiento', undefined, { de: origen.nombre, a: destino.nombre, monto })
+      revalidarFinanzas()
+      return { registrado: true, de: origen.nombre, a: destino.nombre, monto, fecha }
     },
   },
 ]

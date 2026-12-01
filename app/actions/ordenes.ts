@@ -5,6 +5,7 @@ import { redirect }       from 'next/navigation'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { getCurrentProfile } from '@/lib/auth'
 import { logAudit }          from '@/lib/audit'
+import { crearOrdenDesdeCotizacion } from '@/lib/ordenes'
 
 async function requireAdmin() {
   const profile = await getCurrentProfile()
@@ -23,126 +24,10 @@ export async function crearOrdenEjecucion(
   tipoVenta: 'proyecto' | 'directa' = 'proyecto',
 ) {
   const profile = await requireAdmin()
-  const admin   = createAdminClient()
 
-  // ¿Ya existe una OE para esta cotización?
-  const { data: existing } = await admin
-    .from('ordenes_ejecucion')
-    .select('id')
-    .eq('cotizacion_id', cotizacionId)
-    .eq('tenant_id', profile.tenant_id!)
-    .maybeSingle()
-
-  if (existing) redirect(`/admin/ordenes/${existing.id}`)
-
-  // Verificar que la cotización pertenece al tenant
-  const { data: cot } = await admin
-    .from('cotizaciones')
-    .select('id')
-    .eq('id', cotizacionId)
-    .eq('tenant_id', profile.tenant_id!)
-    .maybeSingle()
-
-  if (!cot) throw new Error('Cotización no encontrada')
-
-  // Leer ítems ordenados explícitamente — evita orden arbitrario de PostgREST
-  const { data: cotItems } = await admin
-    .from('cotizacion_items')
-    .select('referencia, marca, proveedor, descripcion, cantidad, precio_unitario, descuento, costo_unitario, moneda_costo, trm, orden')
-    .eq('cotizacion_id', cotizacionId)
-    .order('orden', { ascending: true })
-
-  const items = (cotItems ?? []) as Array<{
-    referencia: string | null; marca: string | null; proveedor: string | null; descripcion: string
-    cantidad: number; precio_unitario: number; descuento: number
-    costo_unitario: number; moneda_costo: string; trm: number | null
-    orden: number
-  }>
-
-  // Total neto de venta (con descuentos) — SIN IVA
-  const totalCotizacion = Math.round(
-    items.reduce((sum, it) => {
-      const bruto = it.cantidad * it.precio_unitario
-      return sum + bruto * (1 - (it.descuento ?? 0) / 100)
-    }, 0)
-  )
-  // Total que el cliente realmente paga (CON IVA 19%)
-  const totalConIva = Math.round(totalCotizacion * 1.19)
-
-  // Consecutivo OE-YYYYMM-NNN
-  const { count } = await admin
-    .from('ordenes_ejecucion')
-    .select('*', { count: 'exact', head: true })
-    .eq('tenant_id', profile.tenant_id!)
-
-  const now         = new Date()
-  const yyyymm      = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
-  const consecutivo = `OE-${yyyymm}-${String((count ?? 0) + 1).padStart(3, '0')}`
-
-  const anticipo_porcentaje = 50
-  const anticipo_monto      = Math.round(totalCotizacion * anticipo_porcentaje / 100)
-
-  const { data: oe, error } = await admin
-    .from('ordenes_ejecucion')
-    .insert({
-      tenant_id:           profile.tenant_id,
-      cotizacion_id:       cotizacionId,
-      contacto_id:         contactoId,
-      consecutivo,
-      estado:              'activa',
-      tipo_venta:          tipoVenta,
-      total_cotizacion:    totalCotizacion,
-      total_con_iva:       totalConIva,
-      anticipo_porcentaje,
-      anticipo_monto,
-    })
-    .select('id')
-    .single()
-
-  if (error || !oe) throw new Error(error?.message ?? 'Error creando orden')
-
-  if (items.length > 0) {
-    await admin.from('oe_items').insert(
-      items.map(it => ({
-        orden_ejecucion_id: oe.id,
-        proveedor:          it.proveedor  ?? null,
-        marca:              it.marca      ?? null,
-        referencia:         it.referencia ?? null,
-        descripcion:        it.descripcion,
-        cantidad:           it.cantidad,
-        precio_unitario:    it.precio_unitario  ?? 0,
-        descuento:          it.descuento        ?? 0,
-        costo_unitario:     it.costo_unitario   ?? 0,
-        moneda_costo:       it.moneda_costo     ?? 'COP',
-        trm:                it.trm              ?? null,
-        estado:             'pendiente',
-        orden:              it.orden ?? 0,
-      }))
-    )
-  }
-
-  // Auto-crear registros de oe_proveedores con la suma de costos
-  const provCostMap = new Map<string, number>()
-  for (const it of items) {
-    if (!it.proveedor) continue
-    const costoCOP = it.moneda_costo === 'USD'
-      ? it.costo_unitario * (it.trm ?? 1)
-      : it.costo_unitario
-    provCostMap.set(
-      it.proveedor,
-      (provCostMap.get(it.proveedor) ?? 0) + it.cantidad * costoCOP
-    )
-  }
-  if (provCostMap.size > 0) {
-    await admin.from('oe_proveedores').insert(
-      Array.from(provCostMap.entries()).map(([proveedor, monto_orden]) => ({
-        orden_ejecucion_id: oe.id,
-        proveedor,
-        monto_orden:   Math.round(monto_orden),
-        anticipo_monto: 0,
-      }))
-    )
-  }
+  const oe = await crearOrdenDesdeCotizacion(profile.tenant_id!, cotizacionId, tipoVenta)
+  if (oe.yaExistia) redirect(`/admin/ordenes/${oe.id}`)
+  const { consecutivo, items } = oe
 
   await logAudit({
     tenantId:   profile.tenant_id,
@@ -151,7 +36,7 @@ export async function crearOrdenEjecucion(
     accion:     'crear_orden_ejecucion',
     entidad:    'orden_ejecucion',
     entidadId:  oe.id,
-    detalles:   { consecutivo, cotizacion_id: cotizacionId, items: items.length },
+    detalles:   { consecutivo, cotizacion_id: cotizacionId, items },
   })
 
   revalidatePath(`/admin/contactos/${contactoId}`)
