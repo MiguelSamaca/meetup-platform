@@ -612,6 +612,31 @@ export const HERRAMIENTAS: Herramienta[] = [
   },
 
   {
+    name: 'ajustar_saldo_inicial',
+    description: 'Corrige el saldo inicial de una cuenta para que el saldo de AV CORE quede igual al del banco. Úsala solo cuando el usuario confirme el ajuste.',
+    inputSchema: {
+      type: 'object',
+      required: ['cuenta', 'saldo_inicial'],
+      properties: {
+        cuenta:        { type: 'string' },
+        saldo_inicial: { type: 'number', description: 'Nuevo saldo inicial (no el saldo actual)' },
+      },
+    },
+    async run(ctx, a) {
+      const cuenta = await cuentaPorNombre(ctx, a.cuenta)
+      const nuevo = Math.round(numero(a.saldo_inicial, NaN) * 100) / 100
+      if (!Number.isFinite(nuevo)) throw new ErrorAgente('saldo_inicial debe ser un número')
+      const admin = createAdminClient()
+      const { data: antes } = await admin.from('cuentas').select('saldo_inicial').eq('id', cuenta.id).single()
+      const { error } = await admin.from('cuentas').update({ saldo_inicial: nuevo }).eq('id', cuenta.id).eq('tenant_id', ctx.tenantId)
+      if (error) throw new Error(error.message)
+      await auditar(ctx, 'actualizar_saldo_caja', 'cuenta', cuenta.id, { cuenta: cuenta.nombre, antes: antes?.saldo_inicial, despues: nuevo })
+      revalidarFinanzas()
+      return { cuenta: cuenta.nombre, saldo_inicial_antes: Number(antes?.saldo_inicial ?? 0), saldo_inicial_nuevo: nuevo }
+    },
+  },
+
+  {
     name: 'crear_categoria',
     description: 'Crea una categoría de movimientos. Si ya existe con ese nombre y clasificación, la devuelve.',
     inputSchema: {
