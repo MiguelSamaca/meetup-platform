@@ -3,6 +3,7 @@ import { getCurrentProfile }  from '@/lib/auth'
 import { redirect }           from 'next/navigation'
 import Link                   from 'next/link'
 import { fmt } from '@/lib/format'
+import { ordenesConCierre } from '@/lib/ventas'
 
 export const metadata = { title: 'Análisis de ventas | Finanzas' }
 
@@ -40,25 +41,20 @@ export default async function AnalisisPage({
   const inicio     = `${mes}-01`
   const inicioNext = `${shiftMes(mes, 1)}-01`
 
-  // Ventas del mes: por fecha de venta (= primer pago del cliente). Si la
-  // migración 027 aún no corre, cae a la fecha de creación de la orden.
-  const camposOE = 'id, consecutivo, total_cotizacion, tipo_venta, contacto_id, created_at'
-  let { data: oes, error: errFecha } = await admin
-    .from('ordenes_ejecucion')
-    .select(`${camposOE}, fecha_venta`)
-    .eq('tenant_id', tid)
-    .gte('fecha_venta', inicio).lt('fecha_venta', inicioNext)
-    .order('fecha_venta', { ascending: false })
-  if (errFecha) {
-    ;({ data: oes } = await admin
-      .from('ordenes_ejecucion')
-      .select(camposOE)
-      .eq('tenant_id', tid)
-      .gte('created_at', inicio).lt('created_at', inicioNext)
-      .order('created_at', { ascending: false }) as unknown as { data: typeof oes })
-  }
+  // Ventas del mes: solo órdenes CERRADAS en el mes (el cliente terminó de
+  // pagar). Los pagos del mes de órdenes que siguen abiertas son anticipos.
+  const enMes = (f: string | null) => !!f && f >= inicio && f < inicioNext
+  const { ordenes, pagos } = await ordenesConCierre(tid)
+  const oes = ordenes
+    .filter(o => enMes(o.fecha_cierre))
+    .sort((a, b) => b.fecha_cierre!.localeCompare(a.fecha_cierre!))
+  const ordenPorId = new Map(ordenes.map(o => [o.id, o]))
+  const anticipos = pagos
+    .filter(p => enMes(p.fecha) && !enMes(ordenPorId.get(p.orden_id)?.fecha_cierre ?? null))
+    .map(p => ({ ...p, orden: ordenPorId.get(p.orden_id)! }))
+  const totalAnticipos = Math.round(anticipos.reduce((s, p) => s + p.monto, 0))
 
-  const oeIds = (oes ?? []).map(o => o.id)
+  const oeIds = oes.map(o => o.id)
 
   // Ítems de esas órdenes (costos)
   const { data: items } = oeIds.length > 0
@@ -80,7 +76,7 @@ export default async function AnalisisPage({
   const catNombre = new Map((cats ?? []).map(c => [c.id, c.nombre]))
 
   // Nombres de contactos (para ventas por cliente)
-  const contactoIds = [...new Set((oes ?? []).map(o => o.contacto_id).filter(Boolean))]
+  const contactoIds = [...new Set([...oes, ...anticipos.map(a => a.orden)].map(o => o.contacto_id).filter(Boolean))] as string[]
   const { data: contactos } = contactoIds.length > 0
     ? await admin.from('contactos').select('id, nombre').in('id', contactoIds)
     : { data: [] }
@@ -183,6 +179,13 @@ export default async function AnalisisPage({
           )
         })}
       </div>
+
+      {totalAnticipos > 0 && (
+        <a href="#anticipos" className="block bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-sm text-blue-800 hover:border-blue-300">
+          Además entraron <span className="font-bold">${fmt(totalAnticipos)}</span> en anticipos de clientes
+          ({anticipos.length}). No son venta hasta que la orden se cierre. Ver detalle ↓
+        </a>
+      )}
 
       {/* Estado de resultados (cascada) */}
       <div className="bg-white rounded-2xl border border-gray-200 p-6 max-w-lg">
@@ -292,10 +295,43 @@ export default async function AnalisisPage({
         )}
       </div>
 
+      {/* Anticipos: pagos de clientes de órdenes que siguen abiertas (no son venta) */}
+      <div id="anticipos" className="bg-white rounded-2xl border border-gray-200 overflow-hidden scroll-mt-20">
+        <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-bold text-gray-800">Anticipos recibidos ({anticipos.length})</h2>
+            <p className="text-xs text-gray-400">Pagos de clientes de órdenes que no se han cerrado. No cuentan como venta del mes.</p>
+          </div>
+          <span className="text-sm font-bold text-blue-600">${fmt(totalAnticipos)}</span>
+        </div>
+        {anticipos.length === 0 ? (
+          <p className="px-5 py-6 text-center text-sm text-gray-400">No hay anticipos en {mesLabel(mes)}.</p>
+        ) : (
+          <div className="divide-y divide-gray-50">
+            {anticipos.map((a, i) => (
+              <Link key={i} href={`/admin/ordenes/${a.orden.id}`}
+                className="flex items-center px-5 py-3 hover:bg-gray-50 gap-3">
+                <span className="text-xs text-gray-400 w-20 shrink-0">
+                  {new Date(a.fecha + 'T12:00:00').toLocaleDateString('es-CO', { day: '2-digit', month: 'short' })}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-gray-800 truncate">{nombreContacto.get(a.orden.contacto_id ?? '') ?? 'Cliente'}</p>
+                  <p className="text-xs text-gray-400">
+                    {a.orden.consecutivo} · cobrado ${fmt(Math.round(a.orden.cobrado))} de ${fmt(a.orden.total_con_iva)} con IVA
+                    ({Math.round(a.orden.cobrado / (a.orden.total_con_iva || 1) * 100)} %)
+                  </p>
+                </div>
+                <span className="text-sm font-bold text-blue-600 shrink-0">${fmt(Math.round(a.monto))}</span>
+              </Link>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Ventas del mes */}
       <div id="ventas" className="bg-white rounded-2xl border border-gray-200 overflow-hidden scroll-mt-20">
         <div className="px-5 py-3 border-b border-gray-100">
-          <h2 className="text-sm font-bold text-gray-800">Ventas del mes ({oes?.length ?? 0})</h2>
+          <h2 className="text-sm font-bold text-gray-800">Ventas cerradas del mes ({oes?.length ?? 0})</h2>
         </div>
         {(oes?.length ?? 0) === 0 ? (
           <p className="px-5 py-8 text-center text-sm text-gray-400">No hay ventas registradas en {mesLabel(mes)}.</p>
@@ -332,6 +368,8 @@ export default async function AnalisisPage({
       </div>
 
       <p className="text-xs text-gray-400">
+        Una venta cuenta en el mes en que se cierra: cuando el cliente termina de pagar la orden (o la orden se marca completada).
+        Lo que paga antes son anticipos y no entra en ventas ni en costos.
         Ventas y costos son valores sin IVA (el IVA no es utilidad). Los costos salen de los equipos de cada orden.
         Los gastos operativos son las salidas del mes clasificadas como operacional, administrativo o financiero.
       </p>
