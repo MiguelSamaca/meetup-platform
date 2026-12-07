@@ -5,6 +5,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { getCurrentProfile } from '@/lib/auth'
 import { logAudit }          from '@/lib/audit'
 import { leerExtracto, clasificar } from '@/lib/davibank'
+import { ajustarAlExtracto, gemelosDelBot } from '@/lib/banco/conciliar'
 
 async function requireAdmin() {
   const profile = await getCurrentProfile()
@@ -27,6 +28,7 @@ export interface FilaPreview {
   asociado:      string     // 'p:<proyecto>' | 'v:<orden>' | ''
   duplicado:     boolean
   revisar:       boolean
+  gemelo_id:     string | null   // ya lo registró el bot de Telegram: al importar solo se ajusta fecha y monto
 }
 
 /** Lee el extracto, clasifica cada fila y marca las que ya estaban cargadas. No guarda nada. */
@@ -100,8 +102,11 @@ export async function previsualizarExtracto(filasCrudas: (string | number)[][]):
       asociado:      c.clasificacion === 'ventas' ? asociarCliente(c.pistaCliente) : '',
       duplicado:     cuenta > 0,
       revisar:       c.revisar,
+      gemelo_id:     null,
     }
   })
+  const gemelos = await gemelosDelBot(tid, filas)
+  filas.forEach((f, i) => { if (!f.duplicado) f.gemelo_id = gemelos[i] })
 
   const ahorros = extracto[0].tipoCuenta.toLowerCase().includes('ahorro')
   const cuentaSugerida = (cuentas ?? []).find(c => c.tipo === (ahorros ? 'ahorros' : 'corriente'))?.id
@@ -113,7 +118,7 @@ export async function previsualizarExtracto(filasCrudas: (string | number)[][]):
 /** Guarda las filas confirmadas. Vuelve a comprobar duplicados por si acaso. */
 export async function importarExtracto(
   cuentaId: string,
-  filas: Pick<FilaPreview, 'fecha' | 'tipo' | 'monto' | 'concepto' | 'clasificacion' | 'categoria_id' | 'asociado'>[],
+  filas: Pick<FilaPreview, 'fecha' | 'tipo' | 'monto' | 'concepto' | 'clasificacion' | 'categoria_id' | 'asociado' | 'gemelo_id'>[],
 ): Promise<{ insertados: number; omitidos: number }> {
   const profile = await requireAdmin()
   const admin   = createAdminClient()
@@ -140,6 +145,7 @@ export async function importarExtracto(
     const k = clave(f.fecha, f.tipo, f.monto)
     const n = yaCargado.get(k) ?? 0
     if (n > 0) { yaCargado.set(k, n - 1); omitidos++; continue }
+    if (f.gemelo_id) { await ajustarAlExtracto(tid, f.gemelo_id, f); omitidos++; continue }
     nuevas.push({
       tenant_id: tid, cuenta_id: cuentaId, fecha: f.fecha, tipo: f.tipo, monto: f.monto,
       concepto: f.concepto?.trim() || null, clasificacion: f.clasificacion,

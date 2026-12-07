@@ -12,6 +12,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { logAudit, type AuditAccion } from '@/lib/audit'
 import { siguienteConsecutivo, filasItems, sincronizarCatalogo, type ItemInput } from '@/lib/cotizaciones'
 import { crearOrdenDesdeCotizacion, crearProyectoDesdeOrden } from '@/lib/ordenes'
+import { ajustarAlExtracto, gemelosDelBot } from '@/lib/banco/conciliar'
 import type { AgenteCtx } from '@/lib/agente/tokens'
 
 type Args = Record<string, any>
@@ -723,10 +724,13 @@ export const HERRAMIENTAS: Herramienta[] = [
         .eq('tenant_id', ctx.tenantId).gte('fecha', fechas[0]).lte('fecha', fechas[fechas.length - 1])
       const ya = new Map<string, number>()
       for (const e of existentes ?? []) { const k = `${e.cuenta_id}|${clave(e.fecha, e.tipo, e.monto)}`; ya.set(k, (ya.get(k) ?? 0) + 1) }
-      const nuevas = [], omitidos = []
-      for (const f of filas) {
+      // Los que el bot ya registró desde el correo, con otra fecha o sin centavos
+      const gemelos = await gemelosDelBot(ctx.tenantId, filas)
+      const nuevas = [], omitidos = [], conciliados = []
+      for (const [i, f] of filas.entries()) {
         const k = `${f.cuenta_id}|${clave(f.fecha, f.tipo, f.monto)}`
         if ((ya.get(k) ?? 0) > 0) { ya.set(k, ya.get(k)! - 1); omitidos.push(`${f.fecha} ${f.tipo} ${f.monto}`); continue }
+        if (gemelos[i]) { await ajustarAlExtracto(ctx.tenantId, gemelos[i]!, f); conciliados.push(`${f.fecha} ${f.tipo} ${f.monto}`); continue }
         nuevas.push(f)
       }
       if (nuevas.length) {
@@ -735,7 +739,8 @@ export const HERRAMIENTAS: Herramienta[] = [
         await auditar(ctx, 'registrar_movimiento', 'movimiento', undefined, { insertados: nuevas.length, omitidos: omitidos.length })
         revalidarFinanzas()
       }
-      return { registrados: nuevas.length, omitidos_por_duplicado: omitidos }
+      if (conciliados.length) revalidarFinanzas()
+      return { registrados: nuevas.length, omitidos_por_duplicado: omitidos, ya_registrados_por_telegram: conciliados }
     },
   },
 

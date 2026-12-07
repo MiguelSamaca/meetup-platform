@@ -3,6 +3,14 @@
     {
       "path": "/api/cron/logitech-poll",
       "schedule": "0 11 * * *"
+    },
+    {
+      "path": "/api/cron/davibank?turno=mediodia",
+      "schedule": "0 17 * * *"
+    },
+    {
+      "path": "/api/cron/davibank?turno=noche",
+      "schedule": "0 2 * * *"
     }
   ]
 }

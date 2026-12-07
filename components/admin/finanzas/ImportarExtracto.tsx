@@ -144,7 +144,8 @@ export default function ImportarExtracto({
                       <td className="px-2 py-1.5 whitespace-nowrap">
                         {f.fecha.slice(8, 10)}/{f.fecha.slice(5, 7)}
                         {f.duplicado && <span className="block text-[10px]">ya cargado</span>}
-                        {!f.duplicado && f.revisar && <span className="block text-[10px] text-amber-600">revisar</span>}
+                        {f.gemelo_id && <span className="block text-[10px] text-blue-600">ya por Telegram</span>}
+                        {!f.duplicado && !f.gemelo_id && f.revisar && <span className="block text-[10px] text-amber-600">revisar</span>}
                       </td>
                       <td className="px-2 py-1.5 max-w-[200px]">
                         <p className="truncate" title={f.descripcion}>{f.descripcion}</p>
